@@ -6,7 +6,7 @@
 #      bash termux.sh install
 #
 #  After that you can use the short command:
-#      darkzone start | stop | restart | status | logs | token | update
+#      darkzone start | stop | restart | status | logs | token | update | doctor | web
 # ──────────────────────────────────────────────────────────────────────────────
 set -Eeuo pipefail
 
@@ -18,6 +18,13 @@ DB_NAME="darkzone"
 PID_FILE="$APP_DIR/bot.pid"
 LOG_FILE="$APP_DIR/bot.log"
 ENV_FILE="$APP_DIR/.env"
+LOG="${DARKZONE_LOG:-$HOME/darkzone-install.log}"
+WEB_PORT="${DARKZONE_WEB_PORT:-8081}"
+WEB_PID="$APP_DIR/web.pid"
+TUN_PID="$APP_DIR/tunnel.pid"
+WEB_LOG="$APP_DIR/web.log"
+TUN_LOG="$APP_DIR/tunnel.log"
+WEB_URL_FILE="$APP_DIR/web.url"
 
 # ── pretty output ─────────────────────────────────────────────────────────────
 if [ -t 1 ]; then
@@ -34,6 +41,29 @@ die()  { printf '%s❌ %s%s\n' "$C_R" "$1" "$C_X" >&2; exit 1; }
 trap 'printf "%s❌ Something failed near line %s of termux.sh. Send a screenshot of this screen to get help.%s\n" "$C_R" "$LINENO" "$C_X" >&2' ERR
 
 # ── small helpers ─────────────────────────────────────────────────────────────
+# Hide secrets in anything we print: bot tokens and passwords inside database links.
+scrub() {
+  sed -u -E 's#[0-9]{6,}:[A-Za-z0-9_-]{30,}#<token-hidden>#g; s#(postgres(ql)?://[^:@/ ]+:)[^@ ]+@#\1***@#g'
+}
+
+# Run one step and keep its output in the log. Returns failure instead of exiting.
+run_soft() {
+  local label="$1"; shift
+  printf '\n== %s\n' "$label" >> "$LOG"
+  "$@" 2>&1 | scrub | tee -a "$LOG"
+}
+
+# Run one install step; if it fails, explain clearly and stop.
+run() {
+  local label="$1"; shift
+  if run_soft "$label" "$@"; then return 0; fi
+  printf '\n%s❌ This step failed: %s%s\n' "$C_R" "$label" "$C_X" >&2
+  printf '%sLast lines of the log:%s\n' "$C_Y" "$C_X" >&2
+  tail -n 25 "$LOG" | scrub >&2
+  printf '\n%s👉 Send a screenshot of this screen, or run:  bash termux.sh doctor%s\n' "$C_B" "$C_X" >&2
+  exit 1
+}
+
 have() { command -v "$1" >/dev/null 2>&1; }
 
 need_termux() {
@@ -84,12 +114,29 @@ bot_running() {
 
 local_db() { [[ "$(env_get DATABASE_URL)" == *127.0.0.1* ]]; }
 
+pid_alive() { # pid_alive FILE : is the process written in FILE still running?
+  local p st
+  p="$(cat "$1" 2>/dev/null || true)"
+  [ -n "$p" ] || return 1
+  kill -0 "$p" 2>/dev/null || return 1
+  st="$(awk '{print $3}' "/proc/$p/stat" 2>/dev/null || true)"
+  [ "$st" != "Z" ]
+}
+kill_pid() { # kill_pid FILE : stop the process written in FILE
+  local f="$1" p
+  p="$(cat "$f" 2>/dev/null || true)"
+  [ -n "$p" ] && kill "$p" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do pid_alive "$f" || break; sleep 1; done
+  if pid_alive "$f"; then kill -9 "$p" 2>/dev/null || true; fi
+  rm -f "$f"
+}
+
 # ── install steps ─────────────────────────────────────────────────────────────
 install_packages() {
   step "1/8  Installing the tools (this can take a few minutes)"
   export DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none
   pkg update -y || warn "pkg update had a problem. If installing fails next, run: termux-change-repo"
-  pkg install -y git curl nodejs-lts python ffmpeg postgresql
+  run "Installing Termux packages" pkg install -y git curl nodejs-lts python ffmpeg postgresql
   if ! have yt-dlp; then
     pkg install -y yt-dlp || pip install -U yt-dlp || warn "Could not install yt-dlp. Downloader commands will not work."
   fi
@@ -106,7 +153,7 @@ install_packages() {
 
 install_pnpm() {
   step "2/8  Installing pnpm"
-  if ! have pnpm; then npm install -g pnpm@10; fi
+  if ! have pnpm; then run "Installing pnpm" npm install -g pnpm@10; fi
   have pnpm || die "pnpm did not install. Try: npm install -g pnpm@10"
   ok "pnpm $(pnpm -v)"
 }
@@ -114,9 +161,10 @@ install_pnpm() {
 fetch_source() {
   step "3/8  Downloading the bot to $APP_DIR"
   if [ -d "$APP_DIR/.git" ]; then
-    (cd "$APP_DIR" && git checkout -- pnpm-workspace.yaml pnpm-lock.yaml 2>/dev/null || true; git pull --ff-only)
+    (cd "$APP_DIR" && git checkout -- pnpm-workspace.yaml pnpm-lock.yaml 2>/dev/null || true)
+    run "Updating the bot files" git -C "$APP_DIR" pull --ff-only
   else
-    git clone --depth 1 "$REPO_URL" "$APP_DIR"
+    run "Downloading the bot files" git clone --depth 1 "$REPO_URL" "$APP_DIR"
   fi
   ok "Bot files ready"
 }
@@ -141,7 +189,7 @@ install_deps() {
   (
     cd "$APP_DIR"
     export NODE_OPTIONS="--max-old-space-size=2048"
-    pnpm install --filter "@workspace/api-server..." --no-frozen-lockfile --config.confirmModulesPurge=false
+    run "Installing the bot packages" pnpm install --filter "@workspace/api-server..." --no-frozen-lockfile --config.confirmModulesPurge=false --reporter=append-only
   )
   ok "Packages installed"
 }
@@ -176,6 +224,48 @@ pg_up() {
 
 # Start the phone's own database, but only when the bot is set up to use it.
 start_postgres() { local_db || return 0; pg_up; }
+
+# Can we log in to the database from DATABASE_URL? Prints the REAL error if not.
+db_ping() {
+  have psql || return 0
+  local url; url="${DATABASE_URL:-$(env_get DATABASE_URL)}"
+  [ -n "$url" ] || { echo "DATABASE_URL is not set"; return 1; }
+  psql "$url" -tAc 'select 1' 2>&1 >/dev/null | head -n 3 | scrub | tr '\n' ' ' | grep . && return 1
+  return 0
+}
+
+# Start the phone's database, create it if missing, and prove we can log in.
+db_ensure() {
+  local err
+  if local_db; then pg_up; fi
+  err="$(db_ping || true)"
+  [ -z "$err" ] && return 0
+  warn "Cannot use the database yet ($err). Trying to fix it..."
+  if local_db; then
+    pg_up
+    createdb "$DB_NAME" 2>&1 | scrub || true
+  fi
+  err="$(db_ping || true)"
+  if [ -z "$err" ]; then ok "Database fixed"; return 0; fi
+  printf '%s❌ The database does not work. Real reason:%s\n   %s\n' "$C_R" "$C_X" "$err" >&2
+  printf '%sTips:%s "Connection refused" = the database is off (run: pg_ctl -D %s start). "does not exist" = run: createdb %s\n' "$C_B" "$C_X" "$PGDATA" "$DB_NAME" >&2
+  die "Fix the database problem above, then run the install command again."
+}
+
+# After a failed table setup: show the real reason, because drizzle-kit hides it.
+db_diagnose() {
+  printf '%s🩺 Checking the database directly...%s\n' "$C_Y" "$C_X" >&2
+  local err; err="$(db_ping || true)"
+  if [ -n "$err" ]; then printf '   Cannot log in: %s\n' "$err" >&2; fi
+  if [ -d "$APP_DIR/lib/db/node_modules/pg" ]; then
+    (cd "$APP_DIR/lib/db" && node -e '
+      const { Client } = require("pg");
+      const c = new Client({ connectionString: process.env.DATABASE_URL });
+      c.connect().then(() => c.query("select version() as v")).then((r) => { console.log("   Node can connect. " + String(r.rows[0].v).split(",")[0]); return c.end(); })
+       .catch((e) => { console.log("   Node cannot connect: " + (e.message || e.code || e)); process.exit(1); });' 2>&1 | scrub >&2) || true
+  fi
+  printf '%sIf it says "Connection refused", start the database:%s pg_ctl -D %s -l %s/server.log start\n' "$C_B" "$C_X" "$PGDATA" "$PGDATA" >&2
+}
 
 get_token() {
   step "6/8  Your Telegram bot token"
@@ -228,8 +318,14 @@ prepare_bot() {
     cd "$APP_DIR"
     export NODE_OPTIONS="--max-old-space-size=2048"
     load_env
-    pnpm --filter @workspace/db run push-force
-    pnpm --filter @workspace/api-server run build
+    db_ensure
+    if ! run_soft "Creating the database tables" pnpm --filter @workspace/db run push-force; then
+      printf '\n%s❌ Creating the database tables failed.%s\n' "$C_R" "$C_X" >&2
+      db_diagnose
+      printf '%s👉 Send a screenshot of this screen, or run:  bash termux.sh doctor%s\n' "$C_B" "$C_X" >&2
+      exit 1
+    fi
+    run "Building the bot" pnpm --filter @workspace/api-server run build
   )
   [ -f "$APP_DIR/artifacts/api-server/dist/index.mjs" ] || die "The build did not produce the bot file. Scroll up for the error."
   ok "Bot built"
@@ -247,6 +343,7 @@ cmd_start() {
   [ -f "$APP_DIR/artifacts/api-server/dist/index.mjs" ] || die "The bot is not installed yet. Run: bash termux.sh install"
   if bot_running; then ok "The bot is already running (pid $(bot_pid))"; return 0; fi
   start_postgres
+  if local_db; then ( load_env; db_ensure ); fi
   have termux-wake-lock && termux-wake-lock || true
   if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE")" -gt 5242880 ]; then mv -f "$LOG_FILE" "$LOG_FILE.old"; fi
   (
@@ -276,6 +373,7 @@ cmd_stop() {
     info "The bot was not running"
   fi
   rm -f "$PID_FILE"
+  web_stop quiet   # never leave a public link open after "darkzone stop"
   have termux-wake-unlock && termux-wake-unlock || true
 }
 
@@ -284,10 +382,103 @@ cmd_status() {
   if local_db; then
     if pg_ctl -D "$PGDATA" status >/dev/null 2>&1; then ok "Database: running"; else warn "Database: stopped"; fi
   fi
-  if [ -f "$LOG_FILE" ]; then info "Last log lines:"; tail -n 5 "$LOG_FILE"; fi
+  if pid_alive "$WEB_PID" && pid_alive "$TUN_PID"; then ok "Pairing page: running"; else info "Pairing page: stopped (start it with: darkzone web)"; fi
+  if [ -f "$LOG_FILE" ]; then info "Last log lines:"; tail -n 5 "$LOG_FILE" | scrub; fi
 }
 
 cmd_logs() { [ -f "$LOG_FILE" ] || die "No log yet. Start the bot first."; tail -n "${1:-40}" -f "$LOG_FILE"; }
+
+# ── public pairing page from your phone (free Cloudflare quick tunnel) ────────
+web_show_url() {
+  local url; url="$(cat "$WEB_URL_FILE" 2>/dev/null || true)"
+  [ -n "$url" ] || return 0
+  cat <<EOF
+
+${C_G}🌐 Your pairing page is live:${C_X}
+
+   ${C_P}${url}${C_X}
+
+Open that link, enter a WhatsApp number, and get a pairing code.
+• Share the link only with people who need to pair.
+• It works only while your phone and Termux stay on.
+• Each time you start it, you get a NEW link.
+• Stop it with:  darkzone web stop
+EOF
+}
+
+web_stop() {
+  kill_pid "$TUN_PID"
+  kill_pid "$WEB_PID"
+  rm -f "$WEB_URL_FILE"
+  [ "${1:-}" = "quiet" ] || ok "Pairing page stopped (the link no longer works)"
+}
+
+web_status() {
+  if pid_alive "$WEB_PID" && pid_alive "$TUN_PID"; then ok "Pairing page: running"; web_show_url
+  else warn "Pairing page: stopped (start it with: darkzone web)"; fi
+}
+
+web_start() {
+  [ -f "$APP_DIR/artifacts/api-server/dist/pair-server.mjs" ] \
+    || die "The pairing server is not built yet. Run: darkzone update"
+  if pid_alive "$WEB_PID" && pid_alive "$TUN_PID"; then ok "The pairing page is already running"; web_show_url; return 0; fi
+  web_stop quiet
+
+  if ! have cloudflared; then run "Installing cloudflared (free tunnel)" pkg install -y cloudflared; fi
+  have cloudflared || die "cloudflared did not install. Try: pkg install cloudflared"
+  [ -f "$PREFIX_DIR/etc/resolv.conf" ] || pkg install -y resolv-conf >/dev/null 2>&1 || true
+  have termux-wake-lock && termux-wake-lock || true
+
+  step "Starting the pairing server"
+  # Clean environment on purpose: this program faces the internet, so it must never
+  # see your Telegram token or your database settings.
+  (
+    cd "$APP_DIR"
+    env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-$PREFIX_DIR/tmp}" \
+      NODE_ENV=production PORT="$WEB_PORT" ENABLE_SESSION_PAIR=true \
+      PAIR_MAX_CONCURRENT="${PAIR_MAX_CONCURRENT:-2}" PAIR_MAX_PER_HOUR="${PAIR_MAX_PER_HOUR:-5}" \
+      nohup node --enable-source-maps artifacts/api-server/dist/pair-server.mjs >> "$WEB_LOG" 2>&1 &
+    echo $! > "$WEB_PID"
+  )
+  sleep "${DARKZONE_WEB_WAIT:-2}"
+  if ! pid_alive "$WEB_PID"; then
+    warn "The pairing server stopped right after starting. Last lines of its log:"
+    tail -n 15 "$WEB_LOG" 2>/dev/null | scrub || true
+    rm -f "$WEB_PID"; die "Run 'darkzone doctor' and send a screenshot."
+  fi
+
+  step "Opening a free public link (Cloudflare quick tunnel)"
+  : > "$TUN_LOG"
+  (
+    cd "$APP_DIR"
+    nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$WEB_PORT" >> "$TUN_LOG" 2>&1 &
+    echo $! > "$TUN_PID"
+  )
+  local url="" i
+  for i in $(seq 1 "${DARKZONE_TUNNEL_WAIT:-45}"); do
+    url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$TUN_LOG" 2>/dev/null | head -n1 || true)"
+    [ -n "$url" ] && break
+    pid_alive "$TUN_PID" || break
+    sleep 1
+  done
+  if [ -z "$url" ]; then
+    warn "No public link appeared. Last lines of the tunnel log:"
+    tail -n 15 "$TUN_LOG" 2>/dev/null | scrub || true
+    web_stop quiet
+    die "The tunnel did not start. Check your internet, then try again. If it keeps failing, run 'darkzone doctor' and send a screenshot."
+  fi
+  printf '%s' "$url" > "$WEB_URL_FILE"
+  web_show_url
+}
+
+cmd_web() {
+  case "${1:-start}" in
+    start)  web_start ;;
+    stop)   web_stop ;;
+    status) web_status ;;
+    *) die "Use: darkzone web   |   darkzone web stop   |   darkzone web status" ;;
+  esac
+}
 
 cmd_token() {
   [ -d "$APP_DIR" ] || die "Install first: bash termux.sh install"
@@ -309,6 +500,36 @@ cmd_update() {
   prepare_bot
   ok "Updated"
   [ "$was_running" -eq 1 ] && cmd_start || info "Start it with: darkzone start"
+}
+
+cmd_doctor() {
+  printf '%s🩺 Dark Zone MD · check-up%s\n' "$C_P" "$C_X"
+  printf 'Phone type:  %s\n' "${DARKZONE_UNAME_M:-$(uname -m)}"
+  printf 'Node:        %s\n' "$(node -v 2>/dev/null || echo "not installed")"
+  printf 'pnpm:        %s\n' "$(pnpm -v 2>/dev/null || echo "not installed")"
+  printf 'Free space:  %s\n' "$(df -h "$HOME" 2>/dev/null | awk 'NR==2{print $4" free of "$2}')"
+  printf 'Memory:      %s\n' "$(awk '/MemTotal/{printf "%d MB total", $2/1024}' /proc/meminfo 2>/dev/null)"
+  if [ ! -d "$APP_DIR" ]; then warn "The bot is not installed yet (no $APP_DIR)."; else
+    printf 'Bot folder:  %s\n' "$APP_DIR"
+    local blocked; blocked="$(grep -c '@esbuild/android-' "$APP_DIR/pnpm-workspace.yaml" 2>/dev/null || true)"
+    printf 'Android build tool allowed (0 = yes): %s\n' "${blocked:-?}"
+    printf 'Android build tool installed: %s\n' "$(ls "$APP_DIR/node_modules/.pnpm" 2>/dev/null | grep -c '^@esbuild+android' || true)"
+    if [ -d "$APP_DIR/artifacts/api-server/node_modules" ]; then
+      printf 'Build tool runs: '
+      (cd "$APP_DIR/artifacts/api-server" && node -e 'const e=require("esbuild");e.transformSync("1",{});console.log("yes (esbuild "+e.version+")")' 2>&1 | tail -n 1 | cut -c1-160) || true
+    else printf 'Packages: not installed yet\n'; fi
+    printf 'Bot built:   %s\n' "$([ -f "$APP_DIR/artifacts/api-server/dist/index.mjs" ] && echo yes || echo no)"
+    printf 'Settings in .env (names only): %s\n' "$(cut -d= -f1 "$ENV_FILE" 2>/dev/null | tr '\n' ' ')"
+    printf 'Telegram token saved: %s\n' "$([ -n "$(env_get TELEGRAM_BOT_TOKEN)" ] && echo yes || echo no)"
+    if local_db; then
+      if pg_ctl -D "$PGDATA" status >/dev/null 2>&1; then printf 'Database:    running\n'; else printf 'Database:    stopped\n'; fi
+      have psql && printf 'Database test: %s\n' "$(psql -h 127.0.0.1 -d "$DB_NAME" -tAc 'select 1' 2>&1 | head -n 1 | cut -c1-120)"
+    fi
+    if bot_running; then ok "Bot is running"; else warn "Bot is not running"; fi
+  fi
+  if [ -f "$LOG" ]; then printf '\n%sLast lines of the install log:%s\n' "$C_Y" "$C_X"; tail -n 25 "$LOG" | scrub; fi
+  if [ -f "$LOG_FILE" ]; then printf '\n%sLast lines of the bot log:%s\n' "$C_Y" "$C_X"; tail -n 15 "$LOG_FILE" | scrub; fi
+  printf '\n%sSend a screenshot of this screen to get help. Your token is hidden above.%s\n' "$C_B" "$C_X"
 }
 
 show_next_steps() {
@@ -370,6 +591,9 @@ Dark Zone MD for Termux
   darkzone logs              watch the log (Ctrl+C to leave)
   darkzone token             change the Telegram bot token
   darkzone update            get the newest version
+  darkzone doctor            check-up: shows what is wrong (token hidden)
+  darkzone web               open a free public pairing page from this phone
+  darkzone web stop          close the public pairing page
 EOF
 }
 
@@ -382,6 +606,8 @@ case "${1:-install}" in
   logs)      shift || true; cmd_logs "${1:-40}" ;;
   token)     cmd_token ;;
   update)    cmd_update ;;
+  doctor)    cmd_doctor ;;
+  web)       shift || true; cmd_web "${1:-start}" ;;
   help|-h|--help) usage ;;
   *) usage; exit 1 ;;
 esac

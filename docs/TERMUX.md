@@ -61,6 +61,9 @@ After the install you get a short command called `darkzone`:
 | `darkzone restart` | Stop and start |
 | `darkzone token` | Change the Telegram bot token |
 | `darkzone update` | Get the newest version of the bot |
+| `darkzone doctor` | Check-up. Shows what is wrong. Your token is hidden |
+| `darkzone web` | Open a **free public pairing page** from your phone (see below) |
+| `darkzone web stop` | Close the public pairing page |
 
 After you restart your phone or close Termux, just open Termux and type `darkzone start`.
 
@@ -75,6 +78,37 @@ Android likes to stop background apps. To help:
 
 If it stops, open Termux and run `darkzone start`.
 
+## 🌐 Let other people pair (free link from your phone)
+
+Render asks for a card for this kind of server, and Hugging Face now charges for Docker Spaces. Your phone can do the job for **free**, using a Cloudflare *quick tunnel*. It needs no account and no card.
+
+1. Make sure your phone has the newest files: `darkzone update`
+2. Start the page:
+
+```bash
+darkzone web
+```
+
+3. Termux prints a link like `https://random-words.trycloudflare.com`. **Copy it and send it to the person who needs to pair.**
+4. They open the link, enter their WhatsApp number, tick the box, and get a pairing code. They type it in **WhatsApp → Linked devices → Link a device → Link with phone number instead**. Their **Session ID** arrives in their own WhatsApp chat
+5. When you are done:
+
+```bash
+darkzone web stop
+```
+
+**Good to know:**
+
+- The link is **new every time** you start it, and it stops working when you stop it, close Termux, or the phone goes to sleep
+- It works only while your phone is **on, awake and online**
+- Cloudflare's quick tunnel is a free demo tool. It has no promise of staying up
+- The page is separate from your bot. The public part **cannot see your Telegram token or your database**
+- At most **2 pairings at once**, and **5 tries per hour** for each visitor
+- Only share the link with people you trust. While someone pairs, your phone briefly handles their WhatsApp login. It sends the Session ID only to their own chat and deletes its copy a few seconds later
+- `darkzone stop` also closes the public link
+
+> 🧪 Tested only with a simulated Termux and a simulated tunnel. Not tested on a real phone or with real WhatsApp yet.
+
 ## 📌 What works and what does not
 
 | Feature | On Termux |
@@ -84,7 +118,7 @@ If it stops, open Termux and run `darkzone start`.
 | Downloaders (YouTube, TikTok, Instagram) | ✅ Works if ffmpeg and yt-dlp installed. The installer adds them |
 | Sticker and image commands | ⚠️ May not work. They use a program (`sharp`) that often cannot run on Android. The bot still starts. Those commands say they are not available |
 | Web dashboard login | ❌ Off. It needs Clerk keys and a public address |
-| The public **Session ID** pairing page | ❌ Not reachable from outside your phone. Use Telegram `/pair` |
+| The public **Session ID** pairing page | ✅ Works with `darkzone web` (temporary free link). Telegram `/pair` also works |
 
 ## 🔒 Safety
 
@@ -112,6 +146,10 @@ See the [Session ID guide](SESSION-ID.md).
 
 | Problem | Fix |
 |---|---|
+| The install says "Creating the database tables failed" (or `drizzle-kit` stops at "Pulling schema from database") | The phone's database was off or could not be reached. Android stops it when Termux closes | The installer now starts and repairs the database by itself, and prints the real reason if it still fails. Run the install command again. To start it by hand: `pg_ctl -D $PREFIX/var/lib/postgresql -l $PREFIX/var/lib/postgresql/server.log start` |
+| The install stops with a red "This step failed" | One step did not work | The screen names the step and shows the log. Run `bash ~/darkzone-bot/termux.sh doctor` and send a screenshot. The full log is `~/darkzone-install.log` |
+| `darkzone web` says "No public link appeared" | The free tunnel could not connect | Check your internet and try again. Run `pkg install resolv-conf`, then try again. If it keeps failing, run `darkzone doctor` and send a screenshot |
+| `darkzone web` says the pairing server is not built | You have an older version | Run `darkzone update` |
 | `pkg update` fails or hangs | Run `termux-change-repo`, pick a mirror near you, and run the install again |
 | "Node ... too old" | Run `pkg upgrade -y`, then the install command again |
 | Install stops during the packages step | The phone may be out of memory or space. Close other apps, free some space, and run the install command again. It continues where it stopped |

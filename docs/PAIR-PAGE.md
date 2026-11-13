@@ -4,6 +4,8 @@ This lets people get a **WhatsApp pairing code** and a **Session ID** from a web
 
 > 🧪 **Beta:** written from the bot's code and tested with a *simulated* WhatsApp. It has not been tested with real WhatsApp yet. Try it first with a **spare number**.
 
+> 💳 **About paying:** Render asks for a payment card before it will start a web service (its support says it is a small check that is reversed). Hugging Face now charges for Docker Spaces. If you do not want to use a card, run the pairing page **from your phone for free**. See [Termux: Let other people pair](TERMUX.md#-let-other-people-pair-free-link-from-your-phone).
+
 ## 🧩 How it works
 
 ```

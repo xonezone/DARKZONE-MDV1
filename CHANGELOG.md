@@ -2,6 +2,28 @@
 
 All notable changes to this project are listed here.
 
+## [1.5.1] - 2026-11-10
+### Fixed
+- Termux: the install failed at "Creating the database tables" when the phone's database was off. The installer and `darkzone start` now start the database, create it if it is missing, and test the login before going on
+- If the tables still fail, the installer shows the real database error, because `drizzle-kit` hides it
+
+## [1.5.0] - 2026-11-09
+### Added
+- `darkzone web` (Termux): opens a **free public pairing page** from your phone with a Cloudflare quick tunnel. No account and no card. `darkzone web stop` closes it, and `darkzone stop` closes it too
+- The public pairing program runs with a clean environment, so it never sees your Telegram token or database settings
+
+### Changed
+- Docs: Render needs a card and Hugging Face Docker Spaces are paid. The Termux route is the free option
+
+## [1.4.1] - 2026-11-05
+### Fixed
+- Termux install: a failing step now says **which** step failed, shows the last lines of the log, and stops. Before, it only showed a line number
+- A pairing-server build problem can no longer stop the bot from building
+
+### Added
+- `darkzone doctor`: a check-up that shows what is wrong (phone type, Node, build tool, database, settings names, logs). Tokens and passwords are hidden
+- The install log is saved to `~/darkzone-install.log`. Tokens and database passwords are hidden before anything is printed or saved
+
 ## [1.4.0] - 2026-11-04
 ### Added
 - **Pairing page** (`pair/`): a stand-alone web page that gets a WhatsApp pairing code and Session ID. Host it free on GitHub Pages or any static host

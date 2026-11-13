@@ -255,7 +255,8 @@ A **Session ID** lets you start the bot already linked to your WhatsApp, without
 5. Paste it into the `SESSION_ID` setting of your bot, then start it
 
 > 🔒 A Session ID is like a password for your WhatsApp. Never share it or put it in a public repo.
-> Running your own pairing page? Read the [Session ID guide](docs/SESSION-ID.md), or the [Pairing Page guide](docs/PAIR-PAGE.md) to host one for free.
+> Running your own pairing page? Read the [Session ID guide](docs/SESSION-ID.md), or the [Pairing Page guide](docs/PAIR-PAGE.md).
+> 📱 No server and no card? Run `darkzone web` in [Termux](docs/TERMUX.md#-let-other-people-pair-free-link-from-your-phone) to open a free temporary pairing link from your phone.
 
 ---
 

@@ -16,6 +16,7 @@ async function buildAll() {
 
   // The bot itself, then the small stand-alone pairing server (no database needed).
   for (const entry of ["src/index.ts", "src/pair-server.ts"]) {
+  try {
   await esbuild({
     entryPoints: [path.resolve(artifactDir, entry)],
     platform: "node",
@@ -121,6 +122,11 @@ globalThis.__dirname = __bannerPath.dirname(globalThis.__filename);
     `,
     },
   });
+  } catch (err) {
+    // The bot (index.ts) must build. The optional pairing server must never stop it.
+    if (entry === "src/index.ts") throw err;
+    console.warn(`Skipped ${entry}: it did not build (${err && err.message ? err.message.split("\n")[0] : "unknown error"}).`);
+  }
   }
 }
 
